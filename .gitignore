@@ -1,0 +1,6 @@
+# Compiled binary
+/pulse
+
+# claude-mem auto-generated per-directory context stubs (keep the root CLAUDE.md)
+**/CLAUDE.md
+!/CLAUDE.md

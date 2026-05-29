@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -35,7 +36,7 @@ func TestCheckHTTPStatus(t *testing.T) {
 		{"expected match", http.StatusAccepted, 202, true, 202},
 		{"expected mismatch", http.StatusOK, 202, false, 200},
 	}
-	c := NewChecker()
+	c := NewChecker(true, 10)
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -62,7 +63,7 @@ func TestCheckHTTPStatus(t *testing.T) {
 
 func TestCheckHTTPConnectionRefused(t *testing.T) {
 	addr := closedAddr(t)
-	c := NewChecker()
+	c := NewChecker(true, 10)
 	res := c.Check(context.Background(), httpTarget("http://"+addr, 0))
 	if res.Up {
 		t.Errorf("Up = true, want false for refused connection")
@@ -87,7 +88,7 @@ func TestCheckHTTPTimeout(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 
-	c := NewChecker()
+	c := NewChecker(true, 10)
 	res := c.Check(ctx, httpTarget(srv.URL, 0))
 	if res.Up {
 		t.Errorf("Up = true, want false on timeout")
@@ -104,7 +105,7 @@ func TestCheckTCP(t *testing.T) {
 	}
 	defer ln.Close()
 
-	c := NewChecker()
+	c := NewChecker(true, 10)
 	up := Target{ID: "t", Type: CheckTCP, Address: ln.Addr().String(), IntervalSeconds: 30, TimeoutSeconds: 5}
 	res := c.Check(context.Background(), up)
 	if !res.Up {
@@ -122,6 +123,99 @@ func TestCheckTCP(t *testing.T) {
 	}
 	if res.Error == "" {
 		t.Errorf("Error empty, want dial error")
+	}
+}
+
+func TestCheckBlocksInternalBydefault(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	blocking := NewChecker(false, 10)
+	res := blocking.Check(context.Background(), httpTarget(srv.URL, 0))
+	if res.Up {
+		t.Errorf("HTTP loopback Up = true, want blocked")
+	}
+	if res.Error != "blocked" {
+		t.Errorf("HTTP loopback Error = %q, want \"blocked\"", res.Error)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	tcp := Target{ID: "t", Type: CheckTCP, Address: ln.Addr().String(), IntervalSeconds: 30, TimeoutSeconds: 5}
+	res = blocking.Check(context.Background(), tcp)
+	if res.Up || res.Error != "blocked" {
+		t.Errorf("TCP loopback Up=%v Error=%q, want blocked", res.Up, res.Error)
+	}
+
+	// With allowInternal the same loopback target succeeds.
+	allowing := NewChecker(true, 10)
+	if res = allowing.Check(context.Background(), tcp); !res.Up {
+		t.Errorf("TCP loopback with allowInternal Up = false (err=%q), want true", res.Error)
+	}
+}
+
+func TestIsBlockedIP(t *testing.T) {
+	blocked := []string{
+		"127.0.0.1", "::1", "10.1.2.3", "192.168.0.1", "172.16.5.5",
+		"169.254.169.254", "0.0.0.0", "fc00::1", "fe80::1", "224.0.0.1",
+	}
+	for _, s := range blocked {
+		if !isBlockedIP(net.ParseIP(s)) {
+			t.Errorf("isBlockedIP(%s) = false, want true", s)
+		}
+	}
+	allowed := []string{"8.8.8.8", "1.1.1.1", "93.184.216.34", "2606:2800:220:1::"}
+	for _, s := range allowed {
+		if isBlockedIP(net.ParseIP(s)) {
+			t.Errorf("isBlockedIP(%s) = true, want false", s)
+		}
+	}
+}
+
+func TestCheckErrorIsClassifiedNotLeaked(t *testing.T) {
+	addr := closedAddr(t)
+	host, _, _ := net.SplitHostPort(addr)
+	c := NewChecker(true, 10)
+
+	res := c.Check(context.Background(), Target{ID: "t", Type: CheckTCP, Address: addr, IntervalSeconds: 30, TimeoutSeconds: 5})
+	if res.Error != "connection_refused" {
+		t.Errorf("Error = %q, want \"connection_refused\"", res.Error)
+	}
+	if strings.Contains(res.Error, host) {
+		t.Errorf("Error %q leaks host %q", res.Error, host)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	res = c.Check(ctx, httpTarget(srv.URL, 0))
+	if res.Error != "timeout" {
+		t.Errorf("Error = %q, want \"timeout\"", res.Error)
+	}
+}
+
+func TestNewCheckerTransportTuning(t *testing.T) {
+	c := NewChecker(false, 7)
+	tr, ok := c.client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("transport type = %T, want *http.Transport", c.client.Transport)
+	}
+	if tr.MaxIdleConnsPerHost != 7 {
+		t.Errorf("MaxIdleConnsPerHost = %d, want 7", tr.MaxIdleConnsPerHost)
+	}
+
+	// A non-positive arg leaves the transport default untouched.
+	def := NewChecker(false, 0)
+	if got := def.client.Transport.(*http.Transport).MaxIdleConnsPerHost; got != 0 {
+		t.Errorf("MaxIdleConnsPerHost = %d, want 0 (default) for non-positive arg", got)
 	}
 }
 

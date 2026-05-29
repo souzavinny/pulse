@@ -19,6 +19,12 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.HistorySize != 100 {
 		t.Errorf("HistorySize = %d, want 100", cfg.HistorySize)
 	}
+	if cfg.MaxTargets != 10_000 {
+		t.Errorf("MaxTargets = %d, want 10000", cfg.MaxTargets)
+	}
+	if cfg.AllowInternalTargets {
+		t.Errorf("AllowInternalTargets = true, want false (secure default)")
+	}
 	if cfg.SchedulerTick != time.Second {
 		t.Errorf("SchedulerTick = %s, want 1s", cfg.SchedulerTick)
 	}
@@ -34,9 +40,11 @@ func TestLoadOverrides(t *testing.T) {
 	t.Setenv("PORT", "9090")
 	t.Setenv("WORKER_COUNT", "4")
 	t.Setenv("HISTORY_SIZE", "50")
+	t.Setenv("MAX_TARGETS", "500")
 	t.Setenv("SCHEDULER_TICK", "250ms")
 	t.Setenv("DEFAULT_INTERVAL", "10s")
 	t.Setenv("DEFAULT_TIMEOUT", "2s")
+	t.Setenv("ALLOW_INTERNAL_TARGETS", "true")
 
 	cfg, err := Load()
 	if err != nil {
@@ -51,6 +59,12 @@ func TestLoadOverrides(t *testing.T) {
 	if cfg.HistorySize != 50 {
 		t.Errorf("HistorySize = %d, want 50", cfg.HistorySize)
 	}
+	if cfg.MaxTargets != 500 {
+		t.Errorf("MaxTargets = %d, want 500", cfg.MaxTargets)
+	}
+	if !cfg.AllowInternalTargets {
+		t.Errorf("AllowInternalTargets = false, want true")
+	}
 	if cfg.SchedulerTick != 250*time.Millisecond {
 		t.Errorf("SchedulerTick = %s, want 250ms", cfg.SchedulerTick)
 	}
@@ -64,10 +78,18 @@ func TestLoadOverrides(t *testing.T) {
 
 func TestLoadInvalid(t *testing.T) {
 	cases := map[string]map[string]string{
-		"bad int":      {"WORKER_COUNT": "lots"},
-		"bad duration": {"SCHEDULER_TICK": "soon"},
-		"zero workers": {"WORKER_COUNT": "0"},
-		"zero history": {"HISTORY_SIZE": "0"},
+		"bad int":           {"WORKER_COUNT": "lots"},
+		"bad duration":      {"SCHEDULER_TICK": "soon"},
+		"bad bool":          {"ALLOW_INTERNAL_TARGETS": "yesplease"},
+		"zero workers":      {"WORKER_COUNT": "0"},
+		"too many workers":  {"WORKER_COUNT": "100000"},
+		"zero history":      {"HISTORY_SIZE": "0"},
+		"huge history":      {"HISTORY_SIZE": "100000000"},
+		"zero max targets":  {"MAX_TARGETS": "0"},
+		"zero interval":     {"DEFAULT_INTERVAL": "0s"},
+		"zero timeout":      {"DEFAULT_TIMEOUT": "0s"},
+		"interval < floor":  {"DEFAULT_INTERVAL": "1s"},
+		"timeout > ceiling": {"DEFAULT_TIMEOUT": "400s"},
 	}
 	for name, env := range cases {
 		t.Run(name, func(t *testing.T) {

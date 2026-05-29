@@ -25,9 +25,14 @@ func TestTargetValidate(t *testing.T) {
 		{"unknown type", func(t *Target) { t.Type = "ping" }, true},
 		{"http missing scheme", func(t *Target) { t.Address = "example.com" }, true},
 		{"http bad url", func(t *Target) { t.Address = "://nope" }, true},
+		{"http with credentials", func(t *Target) { t.Address = "http://user:pass@example.com" }, true},
 		{"tcp missing port", func(t *Target) { t.Type = CheckTCP; t.Address = "db.internal" }, true},
 		{"zero interval", func(t *Target) { t.IntervalSeconds = 0 }, true},
+		{"interval below floor", func(t *Target) { t.IntervalSeconds = 1 }, true},
+		{"interval at floor", func(t *Target) { t.IntervalSeconds = MinIntervalSeconds }, false},
 		{"negative timeout", func(t *Target) { t.TimeoutSeconds = -1 }, true},
+		{"timeout above ceiling", func(t *Target) { t.TimeoutSeconds = MaxTimeoutSeconds + 1 }, true},
+		{"timeout at ceiling", func(t *Target) { t.TimeoutSeconds = MaxTimeoutSeconds }, false},
 		{"out of range status", func(t *Target) { t.ExpectedStatus = 99 }, true},
 	}
 

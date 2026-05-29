@@ -16,6 +16,17 @@ var ErrNotFound = errors.New("target not found")
 // to a client (4xx) error.
 var ErrInvalid = errors.New("invalid target")
 
+// ErrLimitReached is returned by a Store when the configured target cap is hit.
+var ErrLimitReached = errors.New("target limit reached")
+
+// Per-target scheduling bounds. The interval floor stops targets from hammering
+// endpoints every tick; the timeout ceiling stops a single check from pinning a
+// worker for an unbounded time.
+const (
+	MinIntervalSeconds = 5
+	MaxTimeoutSeconds  = 300
+)
+
 // CheckType identifies the protocol used to probe a target.
 type CheckType string
 
@@ -37,10 +48,8 @@ type Target struct {
 	CreatedAt       time.Time `json:"created_at"`
 }
 
-// Interval returns the configured check interval as a duration.
 func (t Target) Interval() time.Duration { return time.Duration(t.IntervalSeconds) * time.Second }
 
-// Timeout returns the configured per-check timeout as a duration.
 func (t Target) Timeout() time.Duration { return time.Duration(t.TimeoutSeconds) * time.Second }
 
 // Validate reports whether the target is well-formed. It is the single source of
@@ -55,6 +64,9 @@ func (t Target) Validate() error {
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			return errors.New("http target requires a valid http(s) URL in address")
 		}
+		if u.User != nil {
+			return errors.New("http target address must not contain credentials")
+		}
 	case CheckTCP:
 		host, port, err := net.SplitHostPort(t.Address)
 		if err != nil || host == "" || port == "" {
@@ -63,11 +75,11 @@ func (t Target) Validate() error {
 	default:
 		return fmt.Errorf("type must be %q or %q", CheckHTTP, CheckTCP)
 	}
-	if t.IntervalSeconds <= 0 {
-		return errors.New("interval_seconds must be > 0")
+	if t.IntervalSeconds < MinIntervalSeconds {
+		return fmt.Errorf("interval_seconds must be >= %d", MinIntervalSeconds)
 	}
-	if t.TimeoutSeconds <= 0 {
-		return errors.New("timeout_seconds must be > 0")
+	if t.TimeoutSeconds <= 0 || t.TimeoutSeconds > MaxTimeoutSeconds {
+		return fmt.Errorf("timeout_seconds must be in 1..%d", MaxTimeoutSeconds)
 	}
 	if t.ExpectedStatus != 0 && (t.ExpectedStatus < 100 || t.ExpectedStatus > 599) {
 		return errors.New("expected_status must be a valid HTTP status code")

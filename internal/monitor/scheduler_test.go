@@ -1,13 +1,33 @@
 package monitor
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
 
 // fakeStore is a minimal Store for scheduler tests; it records results in an
 // unbounded slice per target.
@@ -15,6 +35,20 @@ type fakeStore struct {
 	mu      sync.Mutex
 	targets map[string]Target
 	results map[string][]CheckResult
+	listErr error
+	addErr  error
+}
+
+func (f *fakeStore) setListErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.listErr = err
+}
+
+func (f *fakeStore) setAddErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.addErr = err
 }
 
 func newFakeStore() *fakeStore {
@@ -42,6 +76,9 @@ func (f *fakeStore) GetTarget(id string) (Target, error) {
 func (f *fakeStore) ListTargets() ([]Target, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
 	out := make([]Target, 0, len(f.targets))
 	for _, t := range f.targets {
 		out = append(out, t)
@@ -65,6 +102,9 @@ func (f *fakeStore) AddResult(r CheckResult) error {
 	defer f.mu.Unlock()
 	if _, ok := f.targets[r.TargetID]; !ok {
 		return ErrNotFound
+	}
+	if f.addErr != nil {
+		return f.addErr
 	}
 	f.results[r.TargetID] = append(f.results[r.TargetID], r)
 	return nil
@@ -217,6 +257,106 @@ func TestServiceStopIsClean(t *testing.T) {
 	time.Sleep(20 * time.Millisecond)
 	if got := chk.calls.Load(); got != settled {
 		t.Errorf("checks ran after Stop: %d -> %d", settled, got)
+	}
+}
+
+func TestServiceLogsListError(t *testing.T) {
+	clk := &fakeClock{t: time.Now()}
+	store := newFakeStore()
+	buf := &syncBuffer{}
+	logger := slog.New(slog.NewTextHandler(buf, nil))
+	svc := NewService(store, &fakeChecker{}, Options{
+		Workers: 1, Tick: 2 * time.Millisecond,
+		DefaultInterval: 30 * time.Second, DefaultTimeout: 5 * time.Second,
+		Now: clk.now, Logger: logger,
+	})
+	store.setListErr(errors.New("boom"))
+
+	svc.Start(context.Background())
+	defer svc.Stop()
+
+	eventually(t, time.Second, func() bool { return strings.Contains(buf.String(), "list targets failed") })
+}
+
+func TestServiceLogsStoreError(t *testing.T) {
+	clk := &fakeClock{t: time.Now()}
+	store := newFakeStore()
+	buf := &syncBuffer{}
+	logger := slog.New(slog.NewTextHandler(buf, nil))
+	svc := NewService(store, &fakeChecker{}, Options{
+		Workers: 1, Tick: 2 * time.Millisecond,
+		DefaultInterval: 30 * time.Second, DefaultTimeout: 5 * time.Second,
+		Now: clk.now, Logger: logger,
+	})
+	if _, err := svc.CreateTarget(Target{Name: "x", Type: CheckHTTP, Address: "http://x.test"}); err != nil {
+		t.Fatal(err)
+	}
+	store.setAddErr(errors.New("disk full"))
+
+	svc.Start(context.Background())
+	defer svc.Stop()
+
+	eventually(t, time.Second, func() bool { return strings.Contains(buf.String(), "store result failed") })
+}
+
+func TestServiceConcurrentStartStop(t *testing.T) {
+	// Run under -race: Start's wg.Add must be ordered before Stop's wg.Wait.
+	for i := 0; i < 50; i++ {
+		svc := newTestService(newFakeStore(), &fakeChecker{}, &fakeClock{t: time.Now()})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); svc.Start(context.Background()) }()
+		go func() { defer wg.Done(); svc.Stop() }()
+		wg.Wait()
+		svc.Stop() // ensure any goroutines started after Stop are torn down
+	}
+}
+
+func TestServiceStopBeforeStartIsSafe(t *testing.T) {
+	svc := newTestService(newFakeStore(), &fakeChecker{}, &fakeClock{t: time.Now()})
+	svc.Stop() // must not panic
+}
+
+func TestServiceDoubleStopIsSafe(t *testing.T) {
+	svc := newTestService(newFakeStore(), &fakeChecker{}, &fakeClock{t: time.Now()})
+	svc.Start(context.Background())
+	svc.Stop()
+	svc.Stop() // must not panic or hang
+}
+
+func TestServiceShutdownDoesNotRunQueuedChecks(t *testing.T) {
+	clk := &fakeClock{t: time.Now()}
+	store := newFakeStore()
+	chk := &fakeChecker{gate: make(chan struct{})}
+	// Single worker so the second due target is queued, not started.
+	svc := NewService(store, chk, Options{
+		Workers: 1, Tick: 2 * time.Millisecond,
+		DefaultInterval: 30 * time.Second, DefaultTimeout: 5 * time.Second, Now: clk.now,
+	})
+
+	if _, err := svc.CreateTarget(Target{Name: "a", Type: CheckHTTP, Address: "http://a.test"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CreateTarget(Target{Name: "b", Type: CheckHTTP, Address: "http://b.test"}); err != nil {
+		t.Fatal(err)
+	}
+
+	svc.Start(context.Background())
+	eventually(t, time.Second, func() bool { return chk.calls.Load() >= 1 })
+	time.Sleep(20 * time.Millisecond) // let the second target queue
+
+	// Stop cancels the context: the in-flight check returns via ctx.Done and the
+	// queued target is drained without executing.
+	done := make(chan struct{})
+	go func() { svc.Stop(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop hung; queued job not drained")
+	}
+
+	if got := chk.calls.Load(); got != 1 {
+		t.Errorf("calls = %d, want 1 (queued check must not run on shutdown)", got)
 	}
 }
 

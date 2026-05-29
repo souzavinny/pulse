@@ -65,6 +65,23 @@ func TestComputeStatsMixed(t *testing.T) {
 	}
 }
 
+func TestComputeStatsSingleSample(t *testing.T) {
+	results := []CheckResult{{TargetID: "t", Up: true, Latency: 7 * time.Millisecond, Timestamp: time.Now()}}
+	s := ComputeStats("t", results)
+	if s.UptimePercent != 100 {
+		t.Errorf("UptimePercent = %v, want 100", s.UptimePercent)
+	}
+	want := 7 * time.Millisecond
+	for name, got := range map[string]time.Duration{
+		"min": s.LatencyMin, "avg": s.LatencyAvg, "p50": s.LatencyP50,
+		"p95": s.LatencyP95, "p99": s.LatencyP99, "max": s.LatencyMax,
+	} {
+		if got != want {
+			t.Errorf("Latency%s = %s, want %s (single sample collapses)", name, got, want)
+		}
+	}
+}
+
 func TestComputeStatsAllDown(t *testing.T) {
 	results := []CheckResult{
 		{TargetID: "t", Up: false, Timestamp: time.Now()},

@@ -25,7 +25,7 @@ func target(id string, created time.Time) monitor.Target {
 }
 
 func TestCreateGetDelete(t *testing.T) {
-	m := New(10)
+	m := New(10, 0)
 	now := time.Now()
 	if _, err := m.CreateTarget(target("a", now)); err != nil {
 		t.Fatalf("CreateTarget: %v", err)
@@ -54,37 +54,74 @@ func TestCreateGetDelete(t *testing.T) {
 	}
 }
 
-func TestListTargetsOrderedByCreatedAt(t *testing.T) {
-	m := New(10)
-	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	if _, err := m.CreateTarget(target("c", t0.Add(2*time.Hour))); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := m.CreateTarget(target("a", t0)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := m.CreateTarget(target("b", t0.Add(time.Hour))); err != nil {
-		t.Fatal(err)
+func TestListTargetsInsertionOrder(t *testing.T) {
+	m := New(10, 0)
+	now := time.Now()
+	insert := []string{"c", "a", "b"}
+	for _, id := range insert {
+		if _, err := m.CreateTarget(target(id, now)); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	list, err := m.ListTargets()
 	if err != nil {
 		t.Fatalf("ListTargets: %v", err)
 	}
-	want := []string{"a", "b", "c"}
-	if len(list) != len(want) {
-		t.Fatalf("len = %d, want %d", len(list), len(want))
+	if len(list) != len(insert) {
+		t.Fatalf("len = %d, want %d", len(list), len(insert))
 	}
+	for i, id := range insert {
+		if list[i].ID != id {
+			t.Errorf("list[%d] = %q, want %q (insertion order)", i, list[i].ID, id)
+		}
+	}
+
+	if err := m.DeleteTarget("a"); err != nil {
+		t.Fatal(err)
+	}
+	list, _ = m.ListTargets()
+	want := []string{"c", "b"}
 	for i, id := range want {
 		if list[i].ID != id {
-			t.Errorf("list[%d] = %q, want %q", i, list[i].ID, id)
+			t.Errorf("after delete list[%d] = %q, want %q", i, list[i].ID, id)
 		}
 	}
 }
 
+func TestCreateTargetLimit(t *testing.T) {
+	m := New(10, 2)
+	now := time.Now()
+	if _, err := m.CreateTarget(target("a", now)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.CreateTarget(target("b", now)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.CreateTarget(target("c", now)); !errors.Is(err, monitor.ErrLimitReached) {
+		t.Errorf("3rd CreateTarget err = %v, want ErrLimitReached", err)
+	}
+	// Deleting frees a slot.
+	if err := m.DeleteTarget("a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.CreateTarget(target("c", now)); err != nil {
+		t.Errorf("CreateTarget after delete: %v", err)
+	}
+}
+
+func TestNewPanicsOnZeroHistory(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Fatal("New(0, ...) did not panic")
+		}
+	}()
+	New(0, 10)
+}
+
 func TestResultsRingEviction(t *testing.T) {
 	const size = 5
-	m := New(size)
+	m := New(size, 0)
 	now := time.Now()
 	if _, err := m.CreateTarget(target("a", now)); err != nil {
 		t.Fatal(err)
@@ -120,7 +157,7 @@ func TestResultsRingEviction(t *testing.T) {
 }
 
 func TestResultsUnknownTarget(t *testing.T) {
-	m := New(5)
+	m := New(5, 0)
 	if err := m.AddResult(monitor.CheckResult{TargetID: "ghost"}); !errors.Is(err, monitor.ErrNotFound) {
 		t.Errorf("AddResult: err = %v, want ErrNotFound", err)
 	}
@@ -129,8 +166,31 @@ func TestResultsUnknownTarget(t *testing.T) {
 	}
 }
 
+// BenchmarkConcurrentAddResult exercises the per-ring locking (S8): writes to
+// different targets proceed without serializing on a single store-wide lock.
+func BenchmarkConcurrentAddResult(b *testing.B) {
+	const targets = 16
+	m := New(128, 0)
+	now := time.Now()
+	ids := make([]string, targets)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("t%d", i)
+		if _, err := m.CreateTarget(target(ids[i], now)); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		i := 0
+		for pb.Next() {
+			_ = m.AddResult(monitor.CheckResult{TargetID: ids[i%targets], Up: true})
+			i++
+		}
+	})
+}
+
 func TestConcurrentAccess(t *testing.T) {
-	m := New(50)
+	m := New(50, 0)
 	const targets = 8
 	now := time.Now()
 	for i := 0; i < targets; i++ {

@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 )
@@ -23,9 +25,11 @@ type Options struct {
 	Tick            time.Duration
 	DefaultInterval time.Duration
 	DefaultTimeout  time.Duration
-	// Now is the clock used for CreatedAt and scheduling. Defaults to time.Now;
-	// tests inject a fake for deterministic timing.
+	// Now is the clock used for CreatedAt and scheduling; nil defaults to
+	// time.Now. Intended for tests — production callers should leave it nil.
 	Now func() time.Time
+	// Logger receives scheduler/store errors; nil discards them.
+	Logger *slog.Logger
 }
 
 // Service owns target management and the concurrent checking loop: a single
@@ -33,19 +37,24 @@ type Options struct {
 // workers, which run the checks and record results. It is the logic layer the
 // HTTP handlers delegate to.
 type Service struct {
-	store   Store
-	checker checker
-	opts    Options
-	now     func() time.Time
+	store           Store
+	checker         checker
+	workers         int
+	tick            time.Duration
+	defaultInterval time.Duration
+	defaultTimeout  time.Duration
+	now             func() time.Time
+	logger          *slog.Logger
 
 	jobs chan Target
 
 	mu       sync.Mutex
 	nextDue  map[string]time.Time
 	inflight map[string]bool
+	cancel   context.CancelFunc
+	running  bool
 
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	wg sync.WaitGroup
 }
 
 // NewService builds a Service. Start must be called to begin checking.
@@ -54,14 +63,22 @@ func NewService(store Store, chk checker, opts Options) *Service {
 	if now == nil {
 		now = time.Now
 	}
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
 	return &Service{
-		store:    store,
-		checker:  chk,
-		opts:     opts,
-		now:      now,
-		jobs:     make(chan Target, opts.Workers),
-		nextDue:  make(map[string]time.Time),
-		inflight: make(map[string]bool),
+		store:           store,
+		checker:         chk,
+		workers:         opts.Workers,
+		tick:            opts.Tick,
+		defaultInterval: opts.DefaultInterval,
+		defaultTimeout:  opts.DefaultTimeout,
+		now:             now,
+		logger:          logger,
+		jobs:            make(chan Target, opts.Workers),
+		nextDue:         make(map[string]time.Time),
+		inflight:        make(map[string]bool),
 	}
 }
 
@@ -69,10 +86,10 @@ func NewService(store Store, chk checker, opts Options) *Service {
 // ID and creation time, and persists it. A new target is due immediately.
 func (s *Service) CreateTarget(in Target) (Target, error) {
 	if in.IntervalSeconds == 0 {
-		in.IntervalSeconds = int(s.opts.DefaultInterval / time.Second)
+		in.IntervalSeconds = int(s.defaultInterval / time.Second)
 	}
 	if in.TimeoutSeconds == 0 {
-		in.TimeoutSeconds = int(s.opts.DefaultTimeout / time.Second)
+		in.TimeoutSeconds = int(s.defaultTimeout / time.Second)
 	}
 	if err := in.Validate(); err != nil {
 		return Target{}, fmt.Errorf("%w: %s", ErrInvalid, err)
@@ -114,29 +131,46 @@ func (s *Service) Stats(id string) (Stats, error) {
 	return ComputeStats(id, results), nil
 }
 
-// Start launches the scheduler and worker pool. It returns immediately; the
-// goroutines run until the context is canceled or Stop is called.
+// Start launches the scheduler and worker pool. It returns immediately and is a
+// no-op if already running. The goroutines run until the context is canceled or
+// Stop is called.
 func (s *Service) Start(ctx context.Context) {
+	s.mu.Lock()
+	if s.running {
+		s.mu.Unlock()
+		return
+	}
 	ctx, s.cancel = context.WithCancel(ctx)
-	s.wg.Add(1)
+	s.running = true
+	// Add under the lock: Stop reads cancel under the same lock, so this Add
+	// happens-before any Wait it performs (sync.WaitGroup requires Add to
+	// precede Wait when the counter starts at zero).
+	s.wg.Add(1 + s.workers)
+	s.mu.Unlock()
+
 	go s.scheduleLoop(ctx)
-	for i := 0; i < s.opts.Workers; i++ {
-		s.wg.Add(1)
+	for i := 0; i < s.workers; i++ {
 		go s.worker(ctx)
 	}
 }
 
-// Stop signals the scheduler and workers to exit and blocks until they have.
+// Stop signals the scheduler and workers to exit and blocks until they have. It
+// is safe to call before Start and more than once.
 func (s *Service) Stop() {
-	if s.cancel != nil {
-		s.cancel()
+	s.mu.Lock()
+	cancel := s.cancel
+	s.mu.Unlock()
+	if cancel == nil {
+		return
 	}
+	cancel()
 	s.wg.Wait()
 }
 
 func (s *Service) scheduleLoop(ctx context.Context) {
 	defer s.wg.Done()
-	ticker := time.NewTicker(s.opts.Tick)
+	defer close(s.jobs)
+	ticker := time.NewTicker(s.tick)
 	defer ticker.Stop()
 	for {
 		select {
@@ -154,6 +188,7 @@ func (s *Service) scheduleLoop(ctx context.Context) {
 func (s *Service) dispatchDue(ctx context.Context) {
 	targets, err := s.store.ListTargets()
 	if err != nil {
+		s.logger.Error("scheduler: list targets failed", "err", err)
 		return
 	}
 	now := s.now()
@@ -180,15 +215,19 @@ func (s *Service) dispatchDue(ctx context.Context) {
 	}
 }
 
+// worker processes jobs until the channel is closed and drained. During
+// shutdown (context canceled) it releases queued targets without starting new
+// checks, so the in-flight set never strands a deleted-but-queued target.
 func (s *Service) worker(ctx context.Context) {
 	defer s.wg.Done()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case t := <-s.jobs:
-			s.runCheck(ctx, t)
+	for t := range s.jobs {
+		if ctx.Err() != nil {
+			s.mu.Lock()
+			delete(s.inflight, t.ID)
+			s.mu.Unlock()
+			continue
 		}
+		s.runCheck(ctx, t)
 	}
 }
 
@@ -198,8 +237,14 @@ func (s *Service) runCheck(ctx context.Context, t Target) {
 
 	s.mu.Lock()
 	delete(s.inflight, t.ID)
-	if err == nil {
+	// Reschedule only when the result was stored. If the target was deleted
+	// mid-flight, AddResult returns ErrNotFound: it no longer appears in
+	// ListTargets, so it is never redispatched and skipping nextDue is correct.
+	switch {
+	case err == nil:
 		s.nextDue[t.ID] = s.now().Add(t.Interval())
+	case !errors.Is(err, ErrNotFound):
+		s.logger.Error("scheduler: store result failed", "target", t.ID, "err", err)
 	}
 	s.mu.Unlock()
 }
