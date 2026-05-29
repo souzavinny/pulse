@@ -47,6 +47,13 @@ the guard runs on the resolved IP, so it also covers HTTP redirects and DNS rebi
 
 ## API
 
+Interactive docs are served by the running binary:
+
+- **Swagger UI:** <http://localhost:8080/docs> — browse and try the endpoints.
+- **OpenAPI spec:** <http://localhost:8080/openapi.json> (OpenAPI 3.0.3).
+
+The spec is embedded in the binary; a test keeps its documented paths in sync with the routes.
+
 | Method & path | Description | Success |
 |---------------|-------------|---------|
 | `POST /targets` | create a target | `201` |
