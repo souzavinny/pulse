@@ -4,3 +4,7 @@
 # claude-mem auto-generated per-directory context stubs (keep the root CLAUDE.md)
 **/CLAUDE.md
 !/CLAUDE.md
+
+# PIV artifacts — kept local, not committed
+/plans/
+/reports/
