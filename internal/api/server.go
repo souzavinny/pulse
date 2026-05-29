@@ -60,6 +60,7 @@ func NewServer(svc Service, log *slog.Logger) *Server {
 	for _, rt := range s.apiRoutes() {
 		s.mux.HandleFunc(rt.method+" "+rt.pattern, rt.handler)
 	}
+	s.mux.HandleFunc("GET /openapi.json", s.handleOpenAPISpec)
 	return s
 }
 
