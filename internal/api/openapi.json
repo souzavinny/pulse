@@ -1,0 +1,260 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "pulse",
+    "description": "A concurrent uptime + latency monitor API. Register HTTP(S) or TCP targets; pulse checks them on a per-target schedule and reports uptime and latency stats.",
+    "version": "1.0.0"
+  },
+  "servers": [{ "url": "/" }],
+  "paths": {
+    "/targets": {
+      "get": {
+        "summary": "List targets",
+        "description": "Returns all targets (with their last check status), ordered by creation time.",
+        "operationId": "listTargets",
+        "responses": {
+          "200": {
+            "description": "Targets",
+            "content": {
+              "application/json": {
+                "schema": { "type": "array", "items": { "$ref": "#/components/schemas/Target" } }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Create a target",
+        "operationId": "createTarget",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/CreateTargetRequest" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Target" } } }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "429": {
+            "description": "Target limit reached",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          }
+        }
+      }
+    },
+    "/targets/{id}": {
+      "parameters": [{ "$ref": "#/components/parameters/TargetId" }],
+      "get": {
+        "summary": "Get a target",
+        "operationId": "getTarget",
+        "responses": {
+          "200": {
+            "description": "Target",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Target" } } }
+          },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      },
+      "delete": {
+        "summary": "Delete a target",
+        "description": "Removes the target and drops its check history.",
+        "operationId": "deleteTarget",
+        "responses": {
+          "204": { "description": "Deleted" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/targets/{id}/results": {
+      "parameters": [{ "$ref": "#/components/parameters/TargetId" }],
+      "get": {
+        "summary": "Recent check results",
+        "description": "Returns retained check results for a target, newest first.",
+        "operationId": "getTargetResults",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Maximum number of results to return (most recent).",
+            "required": false,
+            "schema": { "type": "integer", "minimum": 1 }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Results",
+            "content": {
+              "application/json": {
+                "schema": { "type": "array", "items": { "$ref": "#/components/schemas/CheckResult" } }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/targets/{id}/stats": {
+      "parameters": [{ "$ref": "#/components/parameters/TargetId" }],
+      "get": {
+        "summary": "Target statistics",
+        "description": "Computed uptime and latency stats over the retained window.",
+        "operationId": "getTargetStats",
+        "responses": {
+          "200": {
+            "description": "Stats",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Stats" } } }
+          },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/healthz": {
+      "get": {
+        "summary": "Liveness check",
+        "operationId": "health",
+        "responses": {
+          "200": {
+            "description": "Service is up",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": { "status": { "type": "string", "example": "ok" } }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "parameters": {
+      "TargetId": {
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "description": "Target identifier.",
+        "schema": { "type": "string" }
+      }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "Invalid request",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+      },
+      "NotFound": {
+        "description": "Target not found",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+      }
+    },
+    "schemas": {
+      "CheckType": {
+        "type": "string",
+        "enum": ["http", "tcp"],
+        "description": "Probe protocol: http(s) GET or TCP connect."
+      },
+      "CreateTargetRequest": {
+        "type": "object",
+        "required": ["name", "type", "address"],
+        "properties": {
+          "name": { "type": "string", "example": "example" },
+          "type": { "$ref": "#/components/schemas/CheckType" },
+          "address": {
+            "type": "string",
+            "description": "An http(s) URL for type=http, or host:port for type=tcp.",
+            "example": "https://example.com"
+          },
+          "interval_seconds": {
+            "type": "integer",
+            "minimum": 5,
+            "description": "Check interval; defaults to the server's DEFAULT_INTERVAL when omitted.",
+            "example": 30
+          },
+          "timeout_seconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 300,
+            "description": "Per-check timeout; defaults to the server's DEFAULT_TIMEOUT when omitted.",
+            "example": 5
+          },
+          "expected_status": {
+            "type": "integer",
+            "description": "Expected HTTP status (http only). 0 or omitted means any 2xx is up.",
+            "example": 200
+          }
+        }
+      },
+      "Target": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "type": { "$ref": "#/components/schemas/CheckType" },
+          "address": { "type": "string" },
+          "interval_seconds": { "type": "integer" },
+          "timeout_seconds": { "type": "integer" },
+          "expected_status": { "type": "integer" },
+          "created_at": { "type": "string", "format": "date-time" },
+          "last_up": {
+            "type": "boolean",
+            "nullable": true,
+            "description": "Status of the most recent check; absent until the target has been checked."
+          },
+          "last_checked": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true,
+            "description": "Time of the most recent check; absent until checked."
+          }
+        }
+      },
+      "CheckResult": {
+        "type": "object",
+        "properties": {
+          "timestamp": { "type": "string", "format": "date-time" },
+          "up": { "type": "boolean" },
+          "latency_ms": { "type": "number", "description": "Round-trip latency in milliseconds." },
+          "status_code": { "type": "integer", "description": "HTTP status (http checks)." },
+          "error": {
+            "type": "string",
+            "description": "Failure category when down (e.g. timeout, connection_refused, dns_failed, tls_error, blocked)."
+          }
+        }
+      },
+      "LatencyMs": {
+        "type": "object",
+        "description": "Latency percentiles over successful checks, in milliseconds.",
+        "properties": {
+          "min": { "type": "number" },
+          "avg": { "type": "number" },
+          "p50": { "type": "number" },
+          "p95": { "type": "number" },
+          "p99": { "type": "number" },
+          "max": { "type": "number" }
+        }
+      },
+      "Stats": {
+        "type": "object",
+        "properties": {
+          "target_id": { "type": "string" },
+          "samples": { "type": "integer", "description": "Number of checks in the retained window." },
+          "uptime_percent": { "type": "number" },
+          "last_up": { "type": "boolean" },
+          "last_checked": { "type": "string", "format": "date-time" },
+          "latency_ms": { "$ref": "#/components/schemas/LatencyMs" }
+        }
+      },
+      "Error": {
+        "type": "object",
+        "properties": { "error": { "type": "string" } }
+      }
+    }
+  }
+}
