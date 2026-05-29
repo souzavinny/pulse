@@ -12,6 +12,10 @@ import (
 // ErrNotFound is returned by a Store when a target does not exist.
 var ErrNotFound = errors.New("target not found")
 
+// ErrInvalid wraps a target validation failure. Callers use errors.Is to map it
+// to a client (4xx) error.
+var ErrInvalid = errors.New("invalid target")
+
 // CheckType identifies the protocol used to probe a target.
 type CheckType string
 
