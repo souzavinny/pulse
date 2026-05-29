@@ -31,19 +31,35 @@ type Server struct {
 	mux *http.ServeMux
 }
 
+// route is a single API endpoint registration; the table is the source of truth
+// the OpenAPI spec is checked against (see the drift test).
+type route struct {
+	method  string
+	pattern string
+	handler http.HandlerFunc
+}
+
+func (s *Server) apiRoutes() []route {
+	return []route{
+		{http.MethodPost, "/targets", s.handleCreateTarget},
+		{http.MethodGet, "/targets", s.handleListTargets},
+		{http.MethodGet, "/targets/{id}", s.handleGetTarget},
+		{http.MethodDelete, "/targets/{id}", s.handleDeleteTarget},
+		{http.MethodGet, "/targets/{id}/results", s.handleResults},
+		{http.MethodGet, "/targets/{id}/stats", s.handleStats},
+		{http.MethodGet, "/healthz", s.handleHealth},
+	}
+}
+
 // NewServer wires the routes. A nil logger discards server-error logs.
 func NewServer(svc Service, log *slog.Logger) *Server {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
 	s := &Server{svc: svc, log: log, mux: http.NewServeMux()}
-	s.mux.HandleFunc("POST /targets", s.handleCreateTarget)
-	s.mux.HandleFunc("GET /targets", s.handleListTargets)
-	s.mux.HandleFunc("GET /targets/{id}", s.handleGetTarget)
-	s.mux.HandleFunc("DELETE /targets/{id}", s.handleDeleteTarget)
-	s.mux.HandleFunc("GET /targets/{id}/results", s.handleResults)
-	s.mux.HandleFunc("GET /targets/{id}/stats", s.handleStats)
-	s.mux.HandleFunc("GET /healthz", s.handleHealth)
+	for _, rt := range s.apiRoutes() {
+		s.mux.HandleFunc(rt.method+" "+rt.pattern, rt.handler)
+	}
 	return s
 }
 
