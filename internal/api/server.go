@@ -61,6 +61,8 @@ func NewServer(svc Service, log *slog.Logger) *Server {
 		s.mux.HandleFunc(rt.method+" "+rt.pattern, rt.handler)
 	}
 	s.mux.HandleFunc("GET /openapi.json", s.handleOpenAPISpec)
+	s.mux.HandleFunc("GET /docs", s.handleDocsRedirect)
+	s.mux.Handle("GET /docs/", swaggerUIHandler())
 	return s
 }
 
